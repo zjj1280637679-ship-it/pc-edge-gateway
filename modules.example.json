@@ -1,0 +1,20 @@
+{
+  "modules": [
+    {
+      "id": "unit-a",
+      "name": "Local Compute Unit A",
+      "subtitle": "Pluggable local service mounted behind EdgeDock",
+      "category": "ai_control",
+      "enabled": true,
+      "auto_start": false,
+      "route_prefix": "/unit-a",
+      "health_url": "http://127.0.0.1:9001/health",
+      "workdir": "C:\\path\\to\\unit-a",
+      "start_script": "C:\\path\\to\\unit-a\\server.py",
+      "port": 9001,
+      "capabilities": [
+        "health"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 18080,
+  "console_host": "127.0.0.1",
+  "console_port": 18081,
+  "public_url": "https://your-domain.example.com",
+  "direct": {
+    "enabled": true,
+    "public_url": "",
+    "auto_ipv6": true,
+    "auto_upnp": true,
+    "scheme": "http"
+  },
+  "tunnel": {
+    "provider": "ngrok",
+    "ngrok_domain": "your-domain.example.com",
+    "cloudflared_mode": "quick",
+    "cloudflared_named": "",
+    "protocol": "http2"
+  },
+  "extra_tunnels": [
+    {
+      "id": "cf_quick",
+      "enabled": false,
+      "provider": "cloudflared",
+      "cloudflared_mode": "quick",
+      "protocol": "http2",
+      "rate_limit_cooldown_s": 600,
+      "discovery": {
+        "register_url": "https://your-worker.your-subdomain.workers.dev/_register",
+        "register_secret": "REPLACE_WITH_REGISTER_SECRET",
+        "target_path": "/unit-a/mcp",
+        "heartbeat_ttl_s": 180,
+        "token_hashes": [
+          "REPLACE_WITH_SHA256_OF_CLIENT_BEARER_TOKEN"
+        ]
+      }
+    }
+  ],
+  "max_sse_clients": 16,
+  "routes": [
+    {
+      "id": "unit-a",
+      "prefix": "/unit-a",
+      "upstream": "http://127.0.0.1:9001",
+      "strip_prefix": true,
+      "deny_paths": [
+        "/internal/ws"
+      ],
+      "oauth_mcp_path": "/mcp",
+      "sse_paths": [
+        "/events"
+      ]
+    },
+    {
+      "id": "unit-b",
+      "prefix": "/",
+      "upstream": "http://127.0.0.1:9002",
+      "strip_prefix": false,
+      "deny_paths": [],
+      "oauth_mcp_path": "/mcp",
+      "sse_paths": [
+        "/api/events"
+      ]
+    }
+  ]
+}

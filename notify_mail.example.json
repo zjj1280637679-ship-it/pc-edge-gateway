@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "preset": "gmail",
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 465,
+  "security": "ssl",
+  "username": "your-sender@example.com",
+  "password": "REPLACE_WITH_SMTP_APP_PASSWORD",
+  "from_addr": "your-sender@example.com",
+  "recipients": [
+    "your-recipient@example.com"
+  ],
+  "subject_prefix": "[EdgeDock-Route]",
+  "min_interval_s": 60
+}
