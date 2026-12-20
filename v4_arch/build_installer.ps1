@@ -47,7 +47,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $stageDir 'v4_arch') -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $stageDir 'v4_arch\assets') -Force | Out-Null
 
-    $coreFiles = @('__init__.py', 'carriers.py', 'cloudflared_line.py', 'ngrok_line.py', 'ssh_backup.py', 'gateway_v4.py', 'presence_slot.py', 'run_gateway.py', 'VERSION', 'ARCHITECTURE.md', 'USER_ARC.md', 'test_v4.py', 'test_lines.py', 'test_ssh_backup.py')
+    $coreFiles = @('__init__.py', 'carriers.py', 'http_framing.py', 'cloudflared_line.py', 'ngrok_line.py', 'ssh_backup.py', 'gateway_v4.py', 'dashboard.js', 'presence_slot.py', 'run_gateway.py', 'VERSION', 'ARCHITECTURE.md', 'USER_ARC.md', 'test_v4.py', 'test_lines.py', 'test_ssh_backup.py')
     foreach ($f in $coreFiles) {
         Copy-Item -LiteralPath (Join-Path $v4Dir $f) -Destination (Join-Path $stageDir "v4_arch\$f") -Force
     }

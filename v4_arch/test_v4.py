@@ -477,21 +477,30 @@ class TestGatewayV4Live(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(raw), {"path": "/hi", "echo": {"k": "v"}})
 
-            # Dual-plane guard: admin routes reject DNS-rebinding Host & X-Forwarded-* (403);
-            # public-plane /health returns sanitized 200 without leaking internal state.
+            # Admin listener strictly rejects DNS-rebinding Host & X-Forwarded-* (403);
+            # dedicated per-line loopback listeners serve honest `plane` on /health.
             code, _, _ = _http_req(f"{base}/status", headers={"Host": "evil.example.com"})
             self.assertEqual(code, 403)
             code, _, _ = _http_req(f"{base}/status", headers={"X-Forwarded-For": "1.2.3.4"})
             self.assertEqual(code, 403)
             code, _, _ = _http_req(f"{base}/api/intro", headers={"X-Forwarded-Host": "evil.example.com"})
             self.assertEqual(code, 403)
-            code, _, raw_pub_h = _http_req(f"{base}/health", headers={"X-Forwarded-For": "1.2.3.4"})
-            self.assertEqual(code, 200)
-            pub_h = json.loads(raw_pub_h)
-            self.assertEqual(pub_h.get("plane"), "ssh_backup")
-            self.assertNotIn("epoch", pub_h)
-            self.assertNotIn("seq", pub_h)
-            self.assertNotIn("pid", pub_h)
+            code, _, _ = _http_req(f"{base}/health", headers={"X-Forwarded-For": "1.2.3.4"})
+            self.assertEqual(code, 403)
+            for lname in ("cloudflared", "ngrok", "ssh_backup"):
+                lsrv = gw._line_servers.get(lname)
+                if lsrv is not None:
+                    lport = int(lsrv.server_address[1])
+                    code, _, raw_pub_h = _http_req(f"http://127.0.0.1:{lport}/health")
+                    self.assertEqual(code, 200, lname)
+                    pub_h = json.loads(raw_pub_h)
+                    self.assertEqual(pub_h.get("plane"), lname)
+                    self.assertNotIn("epoch", pub_h)
+                    self.assertNotIn("seq", pub_h)
+                    self.assertNotIn("pid", pub_h)
+                    # Admin route unconditionally 403 on every public listener
+                    acode, _, _ = _http_req(f"http://127.0.0.1:{lport}/status")
+                    self.assertEqual(acode, 403, lname)
 
             # Streaming /events SSE (raw socket bypasses proxy)
             conn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=3.0)
@@ -660,7 +669,10 @@ class TestOpenPrimitiveSlots(unittest.TestCase):
                 self.assertIn('data-skin="glass"', html_txt)
                 self.assertIn("edgelite_skin", html_txt)
                 self.assertIn('color-interpolation-filters="sRGB"', html_txt)
-                self.assertIn("var SKINS =", html_txt)
+                self.assertIn('/dashboard.js', html_txt)
+                js_code, _, js_raw = _http_req(f"{base}/dashboard.js")
+                self.assertEqual(js_code, 200)
+                self.assertIn("var SKINS =", js_raw.decode("utf-8"))
                 self.assertIn("复制介绍函", html_txt)
                 self.assertIn("保存技能文档", html_txt)
             finally:
@@ -725,6 +737,205 @@ class TestOpenPrimitiveSlots(unittest.TestCase):
                 gw.stop()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestV42RedesignBlocks(unittest.TestCase):
+    """v4.2 Ready-Gate tests: Keep-Alive, per-line trust profiles, prober, static JS."""
+
+    def test_persistent_keep_alive_and_per_line_auth_profiles(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        valid_upstream_tok = "upstream-bearer-unit-test-token-42"
+
+        class _MockMcpHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                auth = self.headers.get("Authorization", "")
+                if auth != f"Bearer {valid_upstream_tok}":
+                    body = json.dumps({"error": "bad_upstream_auth"}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                req = json.loads(raw.decode("utf-8")) if raw else {}
+                body = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": req.get("id", 1),
+                    "result": {"serverInfo": {"name": "mock-mcp"}, "saw_auth": True},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockMcpHandler)
+        mock_port = int(mock_srv.server_address[1])
+        mock_thr = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thr.start()
+
+        tmp = Path(tempfile.mkdtemp(prefix="v42_ka_"))
+        try:
+            gw = EdgeGatewayV4(
+                GatewayConfig(
+                    state_dir=tmp,
+                    recover_secret="v42-test-recover-secret-123456",
+                    port=0,
+                    upstream_mcp_url=f"http://127.0.0.1:{mock_port}/mcp",
+                )
+            ).start()
+            try:
+                # 1. Verify status_payload() v4.2 contract
+                sp = gw.status_payload()
+                self.assertIn("loopback_only", sp)
+                self.assertTrue(sp["loopback_only"])
+                self.assertNotIn("ssh_backup", sp)
+                self.assertIn("lines", sp)
+                for lname in ("cloudflared", "ngrok", "ssh_backup"):
+                    self.assertIn(lname, sp["lines"])
+                    self.assertIn("ready_verified", sp["lines"][lname])
+                    self.assertIn("latency_ms", sp["lines"][lname])
+
+                # 2. Verify POST /api/config/upstream/probe returns latency_ms
+                code, _, raw = _http_req(
+                    f"http://127.0.0.1:{gw.port}/api/config/upstream/probe",
+                    method="POST",
+                    body={"upstream_mcp_url": f"http://127.0.0.1:{mock_port}/mcp"},
+                )
+                self.assertEqual(code, 200)
+                pdata = json.loads(raw)
+                self.assertTrue(pdata["ok"])
+                self.assertIsInstance(pdata["latency_ms"], (int, float))
+
+                # 3. Verify Keep-Alive on cloudflared listener: 401 bad token -> 200 valid upstream token
+                cf_port = int(gw._line_servers["cloudflared"].server_address[1])
+                conn = http.client.HTTPConnection("127.0.0.1", cf_port, timeout=5.0)
+                try:
+                    payload_1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}).encode("utf-8")
+                    conn.request("POST", "/mcp", body=payload_1, headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer wrong-token",
+                    })
+                    r1 = conn.getresponse()
+                    _ = r1.read()
+                    self.assertEqual(r1.status, 401)
+
+                    payload_2 = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "initialize"}).encode("utf-8")
+                    conn.request("POST", "/mcp", body=payload_2, headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {valid_upstream_tok}",
+                    })
+                    r2 = conn.getresponse()
+                    b2 = json.loads(r2.read().decode("utf-8"))
+                    self.assertEqual(r2.status, 200)
+                    self.assertEqual(b2["result"]["serverInfo"]["name"], "mock-mcp")
+
+                    # /dashboard.js must be 403 on public listener
+                    conn.request("GET", "/dashboard.js")
+                    r3 = conn.getresponse()
+                    _ = r3.read()
+                    self.assertEqual(r3.status, 403)
+                finally:
+                    conn.close()
+
+                # 4. Verify Keep-Alive on admin listener: POST /api/lines/cloudflared/stop -> GET /health -> 200
+                aconn = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=5.0)
+                try:
+                    aconn.request("POST", "/api/lines/cloudflared/stop", body=b"{}", headers={"Content-Type": "application/json"})
+                    ar1 = aconn.getresponse()
+                    _ = ar1.read()
+                    self.assertEqual(ar1.status, 200)
+
+                    aconn.request("GET", "/health")
+                    ar2 = aconn.getresponse()
+                    ab2 = json.loads(ar2.read().decode("utf-8"))
+                    self.assertEqual(ar2.status, 200)
+                    self.assertEqual(ab2["status"], "ok")
+                finally:
+                    aconn.close()
+
+                # 5. Verify ssh_backup listener requires isolated ssh_token (NOT upstream Bearer)
+                ssh_port = int(gw._line_servers["ssh_backup"].server_address[1])
+                s_code, _, s_raw = _http_req(
+                    f"http://127.0.0.1:{ssh_port}/mcp",
+                    method="POST",
+                    headers={"Authorization": f"Bearer {valid_upstream_tok}"},
+                    body={"jsonrpc": "2.0", "id": 3, "method": "initialize"},
+                )
+                self.assertEqual(s_code, 401)
+                self.assertEqual(json.loads(s_raw).get("plane"), "ssh_backup")
+
+                # 6. Verify 413 payload cap (send header without pushing 4MiB into closed Windows socket)
+                hconn = http.client.HTTPConnection("127.0.0.1", cf_port, timeout=5.0)
+                try:
+                    hconn.putrequest("POST", "/mcp")
+                    hconn.putheader("Content-Type", "application/json")
+                    hconn.putheader("Content-Length", str(4 * 1024 * 1024 + 128))
+                    hconn.endheaders()
+                    hr = hconn.getresponse()
+                    _ = hr.read()
+                    self.assertEqual(hr.status, 413)
+                    self.assertEqual((hr.getheader("Connection") or "").lower(), "close")
+                finally:
+                    hconn.close()
+
+                # 7. Verify active readiness prober promotes starting_unverified -> ready_verified
+                class _FakeLine:
+                    def __init__(self, url: str) -> None:
+                        self._url = url
+                        self._rv = False
+
+                    def status(self) -> dict:
+                        return {"running": True, "public_url": self._url, "ready_verified": self._rv, "last_error": ""}
+
+                    def set_ready_verified(self, v: bool) -> None:
+                        self._rv = bool(v)
+
+                fl = _FakeLine(f"http://127.0.0.1:{cf_port}")
+                res_ok = gw._prober.probe_line_once("cloudflared", fl)
+                self.assertTrue(res_ok["ready_verified"])
+                self.assertEqual(res_ok["phase"], "ready_verified")
+                self.assertIsInstance(res_ok["latency_ms"], (int, float))
+
+                # Wrong plane fails verification
+                res_bad = gw._prober.probe_line_once("ngrok", fl)
+                self.assertFalse(res_bad["ready_verified"])
+                self.assertEqual(res_bad["error"], "plane_mismatch")
+            finally:
+                gw.stop()
+        finally:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_degraded_channel_keeps_stage_degraded(self) -> None:
+        from v4_arch.gateway_v4 import _check_channels
+
+        reg = PeerChannelRegistry()
+        reg.register(
+            PeerChannel(
+                id="line:cloudflared",
+                kind="cloudflared",
+                url="https://example-pending.trycloudflare.com",
+                state=HealthState.DEGRADED,
+            )
+        )
+        state, code, _detail = _check_channels(reg)
+        self.assertEqual(state, HealthState.DEGRADED)
+        self.assertEqual(code, "no_healthy_peer")
+
+        reg.update_health("line:cloudflared", HealthState.OK, latency_ms=42.0)
+        state_ok, code_ok, _detail_ok = _check_channels(reg)
+        self.assertEqual(state_ok, HealthState.OK)
+        self.assertEqual(code_ok, "healthy")
 
 
 if __name__ == "__main__":

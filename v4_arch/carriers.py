@@ -247,7 +247,7 @@ class PeerChannelRegistry:
         *,
         exclude_ids: set[str] | frozenset[str] | None = None,
     ) -> list[PeerChannel]:
-        """Equal-peer ordering: health tier -> latency -> channel id.
+        """Equal-peer ordering: health level -> latency -> channel id.
 
         No vendor or kind preference is hardcoded.
         """

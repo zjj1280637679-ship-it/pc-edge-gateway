@@ -1,7 +1,7 @@
 # EdgeLite v4.1 — Hardened Four-Tuple Specification (`1 + 1 = 2`)
 
 > Status: Active Spec (Docs Only) · Scope: `D:\pc-edge-gateway\v4_arch\` · Audit Anchor: `2026-12-20`  
-> Cross-references: [STANDALONE_INGRESS_BLUEPRINT.md](STANDALONE_INGRESS_BLUEPRINT.md) · [SSH_BACKUP_CHANNEL_BLUEPRINT.md](SSH_BACKUP_CHANNEL_BLUEPRINT.md)  
+> Cross-references: [STANDALONE_INGRESS_BLUEPRINT.md](STANDALONE_INGRESS_BLUEPRINT.md) · [SSH_BACKUP_CHANNEL_BLUEPRINT.md](SSH_BACKUP_CHANNEL_BLUEPRINT.md) · [ARCHITECTURE_REDESIGN_v42.md](ARCHITECTURE_REDESIGN_v42.md)  
 > Constraint: Documentation only; zero `.py`/`.ps1` changes, zero plaintext secrets/tokens, zero legacy runtime coupling.
 
 ---
@@ -124,9 +124,8 @@ EdgeLite v4.1 在代码、进程、端口与凭据上与旧版 EdgeDock 严格�
 | 级别 | 待办摘要 |
 | :--- | :--- |
 | **P2** | `NgrokTelemetry.set_meta()` 仍保留未使用的可选参数 `last_web_port`。 |
-| **P2** | `status_payload()` 存在顶层重复的 `ssh_backup` 字段（待收敛至统一 `lines` 映射 + 显式顶层 `loopback_only`）。 |
 | **P2** | 缺少 `.github/workflows/ci.yml` 自动化就绪门禁工作流。 |
-| **P2** | 缺少 `SECURITY.md`、`CONTRIBUTING.md`、`v4_arch/config.example.json`，以及根 `README.md` 中区分旧版 EdgeDock（`v1.2.0`）与独立版 EdgeLite（`v4.1.0`）的说明节。 |
+| **P2** | 缺少 `SECURITY.md`、`CONTRIBUTING.md`、`v4_arch/config.example.json`，以及根 `README.md` 中区分旧版 EdgeDock（`v1.2.0`）与独立版 EdgeLite（`v4.2.0`）的说明节。 |
 | **P2** | `test_v4.py` 待从 `mkdtemp` 对齐为 `TemporaryDirectory()` 自动清理。 |
 
 ### 3.3 明确驳回的越界挑刺（Rejected Out-of-Invariant Nitpicks）
@@ -134,3 +133,30 @@ EdgeLite v4.1 在代码、进程、端口与凭据上与旧版 EdgeDock 严格�
 - **不**封禁 `upstream_mcp_url` 的回环（loopback）或局域网私网 IP（本机/LAN MCP 业务上游属核心合法场景）。
 - **不**为本地构建安装包强求 EV 代码签名。
 - **不**将 `custom_vps` 的 `identity_file` 锁死在单一硬编码目录。
+
+---
+
+## 4. Live Dogfooding Pitfalls (2026-12-20)
+
+以下故障均来自 `2026-12-20` 实机 dogfooding 实测，按 **依赖误判 → 策略变质 → 实测症状 → 架构防线** 归因。对应最小重构方案见 [ARCHITECTURE_REDESIGN_v42.md](ARCHITECTURE_REDESIGN_v42.md)。
+
+| 编号 | 依赖误判（Dependency Misjudgment） | 策略变质（Policy Degeneration） | 实测症状（Empirical Symptom） | 架构防线（v4.2 Defense） |
+| --- | --- | --- | --- | --- |
+| **Pitfall A — HTTP/1.1 Keep-Alive Request-Body Desync** | 误假定 Python HTTP handler 在提前拒绝或无体 `POST` 返回后，底层连接会自动丢弃未读请求体。 | 提前返回 `401` 或处理无体 `POST` 时既未排空 `Content-Length` 也未发送 `Connection: close`，残留请求体被解析为同一连接上的下一条请求行。 | 公网 `cloudflared` 在 `401` 之后返回 `400 Bad request syntax`；回环 `:18090` 在 `POST /api/lines/cloudflared/stop` 后紧跟 `GET /health` 返回 `501`。 | 收敛单一属主 HTTP 帧与 Keep-Alive 辅助模块：提前拒绝与无体 `POST` 强制排空或 `Connection: close`；增加持久化单连接 `401 → 200` 门禁测试（见 [ARCHITECTURE_REDESIGN_v42.md §2, §6](ARCHITECTURE_REDESIGN_v42.md)）。 |
+| **Pitfall B — Per-Line Policy Overflow** | 误将 `ssh_backup`（第三方终结 TLS）的临时令牌门禁当作所有公网入站通道的共享前置条件，共用同一回环监听器。 | 单线策略溢出并劫持整个公网平面，导致自带端到端 TLS 的 `cloudflared` 也被迫套用 `ssh_backup` 身份与 `ssh_token` 拦截规则。 | 公网 `GET /health` 诚实度失真，回报 `plane: "ssh_backup"`；即便经由 `cloudflared`，所有 `POST /mcp` 均返回 `401 no_active_token`；而直连回环 `127.0.0.1:18765/mcp` 在 `15.5 ms` 内返回 `200`。 | 每条通道线绑定独立回环临时端口（`127.0.0.1:0`）与专属信任模型：`cloudflared`/`ngrok` 原样透传上游 `Bearer` 并回报真实 `plane`，仅 `ssh_backup` 启用隔离 `ssh_token`（见 [ARCHITECTURE_REDESIGN_v42.md §1](ARCHITECTURE_REDESIGN_v42.md)）。 |
+| **Pitfall C — False-Red Metric Degeneration** | 误以为只要进程存活并输出 URL，后续状态会自动在控制面同步完成，缺少主动端到端探活闭环。 | 缺少后台定时探测 `<public_url>/health`，使就绪标记长期停留在初始未验证态，与真实公网可达状态脱节（由假绿灯退化为假红灯）。 | `cloudflared` 公网 URL 在 `8.11 s` 内就绪且 `GET /health` 返回 `200`，但 `ready_verified` 仍长期卡死 `false`，超过 `38.46 s` 仍未晋升，`stages.channels` 卡在 `degraded/no_public_ingress`。 | 引入后台主动就绪探测器（`stopped` → `starting_unverified` → `ready_verified`），同时校验 HTTP `200`、匹配 `plane` 与实测 `latency_ms`（见 [ARCHITECTURE_REDESIGN_v42.md §3](ARCHITECTURE_REDESIGN_v42.md)）。 |
+| **Pitfall D — Missing Live Probe UX & UI Gap** | 误假定用户保存 `upstream_mcp_url` 后能自行确认上游连通性，且后端状态字段会自动体现在控制面 HTML 中。 | 控制面既缺少保存时的即时探测接口，又在前端 HTML 中遗漏 `ready_verified` 字段渲染，迫使用户依赖外部 curl 排障。 | 保存 `upstream_mcp_url` 后无任何即时可达性反馈；面板 HTML 不展示 `ready_verified` 状态。 | 抽离独立静态 `dashboard.js`，新增 `POST /api/config/upstream/probe` 并在 UI 显式渲染 `ready_verified` 与 `latency_ms`（见 [ARCHITECTURE_REDESIGN_v42.md §4](ARCHITECTURE_REDESIGN_v42.md)）。 |
+| **Pitfall E — Arbitrary-Key Config Redaction Lesson** | 误假定 JSON 配置中的凭据只会存放在 `token`、`secret` 等常见键名下。 | 仅按固定键名扫描脱敏会漏掉以 Agent ID 或自定义标识作为键名的凭据值，存在诊断输出泄密风险。 | 审查发现仅按 `token`/`secret` 键名匹配的扫描策略可能暴露非标准键名下的实机凭据值。 | 严禁直接读取或打印原始实机凭据文件；所有配置检查与诊断工具一律按值模式（value/schema）执行脱敏，而非仅依赖固定键名（见 [ARCHITECTURE_REDESIGN_v42.md §6](ARCHITECTURE_REDESIGN_v42.md)）。 |
+
+### 4.1 v4.2.0 Closure & Live Verification (`2026-12-20`)
+
+**Status: Closed / Verified (`2026-12-20`)**
+
+| 级别 | v4.2.0 闭环项与实测结果 |
+| :--- | :--- |
+| **P0 / v4.2** | **Per-line listeners & trust profiles**: `cloudflared`（`:49735`）、`ngrok`（`:49737`）、`ssh_backup`（`:49738`）各绑定独立回环端口；`status_payload()` 已收敛至统一 `lines` 映射 + 显式 `loopback_only: true`（移除顶层重复 `ssh_backup`）。 |
+| **P0 / v4.2** | **Single-owner `http_framing.py` routing**: `_GatewayHandler._proxy_to_upstream()` 使用 `read_bounded_body()`（`400`/`413` 强制 `force_close=True`）与 `stream_sse_response()`；`_read_json_body()` 使用 `read_bounded_body()`；`_handle_sse()` 显式设置 `close_connection = True` 安全收口；`_handle_public_plane()` 与 `_dispatch_declarative()` 改用 `extract_trusted_client_ip()` 并在早期 `400`/`401`/`403`/`404` 拒绝上统一 `drain_before_send=True`。 |
+| **P1 / v4.2** | **`_check_channels()` strict `OK` gate**: 由 `c.state.is_healthy` 收紧为 `c.state == HealthState.OK`，确保 `DEGRADED` 通道（`ready_verified: false`）在未通过主动探测前始终将 `stages.channels.state` 维持在 `"degraded"`（已新增 `test_degraded_channel_keeps_stage_degraded` 回归测试）。 |
+| **P2 / nit** | `carriers.py:250` 文档注释由 `"health tier"` 统一为 `"health level"`。 |
+| **Test / Build** | `node --check dashboard.js` 退出码 `0`；`test_lines.py` + `test_ssh_backup.py` + `test_v4.py` 共 `30/30` 通过；`build_installer.ps1 -CopyToDesktop` 通过（`FORBIDDEN_COUNT: 0`, `MANIFEST_FILE_COUNT: 30`, `EdgeLite_v4_Setup.exe` 桌面与 `dist\` SHA-256 一致）。 |
+| **Live Verification** | 部署至 `:18090`（`version: "4.2.0"`）。启动 `cloudflared` Quick Tunnel 时，`stages.channels.state` 在 `ready_verified: false` 期间保持 `"degraded"`（`0.109s` 起门禁生效，`4.297s` 发现临时 `trycloudflare.com` URL；本机 DNS 解析临时域名出现 `URLError [Errno 11001] getaddrinfo failed`，已按计划干净停机）。在 `cloudflared` 独立线监听器（`127.0.0.1:49735` → `127.0.0.1:18765/mcp`）上复用单一 HTTP/1.1 Keep-Alive 连接完成真实链路校验：`GET /health` → `200`（`plane: "cloudflared"`）、无效 auth `POST /mcp` → `401`（零失步）、有效 Bearer `initialize` → `200`、`tools/list` → `200`（`19` 个工具）、真实只读工具调用 `FileRead` 读取 `VERSION` → `200` 返回 `"4.2.0\n"`。 |

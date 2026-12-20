@@ -362,7 +362,7 @@ try {
         $rawVer = ([System.IO.File]::ReadAllText($srcVersionFile, [System.Text.Encoding]::UTF8)).Trim()
         if ($rawVer) { $AppVersion = $rawVer }
     }
-    $requiredFiles = @('__init__.py', 'carriers.py', 'cloudflared_line.py', 'ngrok_line.py', 'ssh_backup.py', 'gateway_v4.py', 'presence_slot.py', 'run_gateway.py', 'ARCHITECTURE.md', 'USER_ARC.md', 'test_v4.py', 'test_lines.py', 'test_ssh_backup.py')
+    $requiredFiles = @('__init__.py', 'carriers.py', 'http_framing.py', 'cloudflared_line.py', 'ngrok_line.py', 'ssh_backup.py', 'gateway_v4.py', 'dashboard.js', 'presence_slot.py', 'run_gateway.py', 'ARCHITECTURE.md', 'USER_ARC.md', 'test_v4.py', 'test_lines.py', 'test_ssh_backup.py')
     foreach ($rf in $requiredFiles) {
         $fp = Join-Path $srcV4 $rf
         if (-not (Test-Path -LiteralPath $fp)) {
